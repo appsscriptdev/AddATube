@@ -36,7 +36,7 @@ void AddATubeEngine::prepare(double sampleRate, int maxBlockSize, int numChannel
             static_cast<size_t>(preparedChannels),
             order,
             juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR,
-            true);
+            false);
         oversamplers[static_cast<size_t>(i)]->initProcessing(static_cast<size_t>(std::max(64, maxBlockSize)));
     }
 
@@ -44,6 +44,7 @@ void AddATubeEngine::prepare(double sampleRate, int maxBlockSize, int numChannel
     for (int ch = 0; ch < kMaxChannels; ++ch)
         circuits[static_cast<size_t>(ch)].prepare(baseSampleRate * osFactor);
 
+    hasBuiltTables = false;
     smoothedInGain.reset(baseSampleRate, 0.012);
     smoothedOutGain.reset(baseSampleRate, 0.012);
     switchFadeGain.reset(baseSampleRate, 0.015);
@@ -103,8 +104,17 @@ void AddATubeEngine::process(juce::AudioBuffer<float>& buffer,
         switchFadeGain.setTargetValue(1.0f);
     }
 
+    if (!hasBuiltTables || params != lastTableParams)
+    {
+        TubeCircuit tableBuilder;
+        tableBuilder.prepare(baseSampleRate * osFactorForIndex(osIdx));
+        tableBuilder.buildTables(params, sharedTables);
+        lastTableParams = params;
+        hasBuiltTables = true;
+    }
+
     for (int ch = 0; ch < numChannels; ++ch)
-        circuits[static_cast<size_t>(ch)].setParams(params);
+        circuits[static_cast<size_t>(ch)].setParams(params, &sharedTables);
 
     const float targetIn = juce::Decibels::decibelsToGain(inputGainDb);
     const float targetOut = juce::Decibels::decibelsToGain(outputGainDb);
@@ -114,15 +124,32 @@ void AddATubeEngine::process(juce::AudioBuffer<float>& buffer,
     float blockPeakIn = 0.0f;
 
     // Apply input gain and track input peak before oversampling
-    for (int i = 0; i < numSamples; ++i)
+    if (smoothedInGain.isSmoothing())
     {
-        const float gIn = smoothedInGain.getNextValue();
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const float gIn = smoothedInGain.getNextValue();
+            for (int ch = 0; ch < numChannels; ++ch)
+            {
+                float* ptr = buffer.getWritePointer(ch);
+                const float v = ptr[i] * gIn;
+                ptr[i] = v;
+                blockPeakIn = std::max(blockPeakIn, std::abs(v));
+            }
+        }
+    }
+    else
+    {
+        const float gIn = smoothedInGain.getCurrentValue();
         for (int ch = 0; ch < numChannels; ++ch)
         {
             float* ptr = buffer.getWritePointer(ch);
-            const float v = ptr[i] * gIn;
-            ptr[i] = v;
-            blockPeakIn = std::max(blockPeakIn, std::abs(v));
+            for (int i = 0; i < numSamples; ++i)
+            {
+                const float v = ptr[i] * gIn;
+                ptr[i] = v;
+                blockPeakIn = std::max(blockPeakIn, std::abs(v));
+            }
         }
     }
 
@@ -143,26 +170,36 @@ void AddATubeEngine::process(juce::AudioBuffer<float>& buffer,
         {
             float* chData = osBlock.getChannelPointer(static_cast<size_t>(ch));
             auto& circuit = circuits[static_cast<size_t>(ch)];
-            for (size_t n = 0; n < osSamples; ++n)
-            {
-                chData[n] = static_cast<float>(circuit.processSample(static_cast<double>(chData[n])));
-                maxSat = std::max(maxSat, circuit.getLastSaturation());
-                maxGridI = std::max(maxGridI, circuit.getLastGridCurrent());
-                maxBlue = std::max(maxBlue, circuit.getLastBlueGlow());
-            }
+            circuit.processBlock(chData, osSamples);
+            maxSat = std::max(maxSat, circuit.getLastSaturation());
+            maxGridI = std::max(maxGridI, circuit.getLastGridCurrent());
+            maxBlue = std::max(maxBlue, circuit.getLastBlueGlow());
         }
 
         os->processSamplesDown(block);
     }
 
     // Apply output gain and clickless switch fade
-    for (int i = 0; i < numSamples; ++i)
+    if (smoothedOutGain.isSmoothing() || switchFadeGain.isSmoothing())
     {
-        const float gOut = smoothedOutGain.getNextValue() * switchFadeGain.getNextValue();
-        for (int ch = 0; ch < numChannels; ++ch)
+        for (int i = 0; i < numSamples; ++i)
         {
-            float* ptr = buffer.getWritePointer(ch);
-            ptr[i] *= gOut;
+            const float gOut = smoothedOutGain.getNextValue() * switchFadeGain.getNextValue();
+            for (int ch = 0; ch < numChannels; ++ch)
+                buffer.getWritePointer(ch)[i] *= gOut;
+        }
+    }
+    else
+    {
+        const float gOut = smoothedOutGain.getCurrentValue() * switchFadeGain.getCurrentValue();
+        if (std::abs(gOut - 1.0f) > 1.0e-6f)
+        {
+            for (int ch = 0; ch < numChannels; ++ch)
+            {
+                float* ptr = buffer.getWritePointer(ch);
+                for (int i = 0; i < numSamples; ++i)
+                    ptr[i] *= gOut;
+            }
         }
     }
 

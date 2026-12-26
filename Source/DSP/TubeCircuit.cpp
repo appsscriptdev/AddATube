@@ -9,7 +9,15 @@ namespace addatube
 namespace
 {
 constexpr double kTwoPi = 6.28318530717958647692;
+
+inline double unwarpGridVoltage(int ix, int numX, double maxT, double warpScale) noexcept
+{
+    const double t = -maxT + (2.0 * maxT) * (static_cast<double>(ix) / static_cast<double>(numX - 1));
+    return (t >= 0.0)
+        ? (warpScale * t / (1.0 - t))
+        : (warpScale * t / (1.0 + t));
 }
+} // namespace
 
 void TubeCircuit::prepare(double sampleRate) noexcept
 {
@@ -20,6 +28,8 @@ void TubeCircuit::prepare(double sampleRate) noexcept
     outTx.prepare(fs);
     solveOperatingPoint();
     updateCachedCoeffs();
+    buildTables(params, ownedTables);
+    activeTables = &ownedTables;
     reset();
 }
 
@@ -54,8 +64,11 @@ void TubeCircuit::reset() noexcept
     lastBlueGlow = 0.0;
 }
 
-void TubeCircuit::setParams(const CircuitParams& newParams) noexcept
+void TubeCircuit::setParams(const CircuitParams& newParams, const TubeCircuitTables* externalTables) noexcept
 {
+    if (externalTables != nullptr)
+        activeTables = externalTables;
+
     if (params == newParams)
         return;
 
@@ -64,6 +77,16 @@ void TubeCircuit::setParams(const CircuitParams& newParams) noexcept
     params = newParams;
     solveOperatingPoint();
     updateCachedCoeffs();
+
+    if (externalTables == nullptr)
+    {
+        buildTables(params, ownedTables);
+        activeTables = &ownedTables;
+    }
+    else
+    {
+        activeTables = externalTables;
+    }
 
     if (topologyChanged)
         reset();
@@ -97,6 +120,7 @@ void TubeCircuit::updateCachedCoeffs() noexcept
     cached.vScreenTarget = bPlus * spec.defaultVg2Ratio;
     cached.rScreen = 2200.0 + params.supplySag * 12000.0;
     cached.alphaScreen = 1.0 - std::exp(-dt / 0.12);
+    cached.alphaDiodeSag = 1.0 - std::exp(-dt / (0.002 + params.supplySag * 0.04));
 
     auto computeMillerAlpha = [&](const KorenParams& kp) -> double
     {
@@ -121,6 +145,125 @@ void TubeCircuit::updateCachedCoeffs() noexcept
 
     cached.alphaMillerB = computeMillerAlpha(spec.secondary);
     cached.alphaOutB = computeOutAlpha(spec.secondary, 47000.0);
+}
+
+void TubeCircuit::populateStageTable(const TubeSpec& spec,
+                                     bool useSecondary,
+                                     double rl,
+                                     double rkUnbyp,
+                                     double ik0Ref,
+                                     double vk0Ref,
+                                     double vg20Ref,
+                                     double warpScale,
+                                     TubeCircuitTables::StageTable& table) const noexcept
+{
+    const double bPlus = std::clamp(params.plateVoltage, 20.0, 480.0);
+    table.warpScale = warpScale;
+    table.bPlus = bPlus;
+    table.invBPlus = 1.0 / bPlus;
+
+    const bool hasScreen = (spec.topology != TubeTopology::Triode && spec.topology != TubeTopology::DissimilarDualTriode);
+
+    for (int is = 0; is < TubeCircuitTables::kNumS; ++is)
+    {
+        const double psuRatio = TubeCircuitTables::kMinPsuRatio
+            + (TubeCircuitTables::kMaxPsuRatio - TubeCircuitTables::kMinPsuRatio)
+              * (static_cast<double>(is) / static_cast<double>(TubeCircuitTables::kNumS - 1));
+        const double vPsu = std::max(15.0, bPlus * psuRatio);
+
+        double vpGuess = vPsu * 0.60;
+        double vkGuess = vk0Ref;
+
+        for (int ix = 0; ix < TubeCircuitTables::kNumX; ++ix)
+        {
+            const double vGrid = unwarpGridVoltage(ix, TubeCircuitTables::kNumX, TubeCircuitTables::kMaxT, warpScale);
+            TubeCurrentResult res{};
+            const double vp = solveSingleStageInstant(spec, useSecondary, vGrid, vPsu, vk0Ref, vg20Ref,
+                                                      rl, rkUnbyp, ik0Ref, vpGuess, vkGuess, res, 12, 1.0e-7);
+
+            double dvp_dvg2 = 0.0;
+            if (hasScreen)
+            {
+                double vpP = vpGuess, vkP = vkGuess;
+                TubeCurrentResult resP{};
+                const double dv = 0.5;
+                const double vpDelta = solveSingleStageInstant(spec, useSecondary, vGrid, vPsu, vk0Ref, vg20Ref + dv,
+                                                               rl, rkUnbyp, ik0Ref, vpP, vkP, resP, 6, 1.0e-6);
+                dvp_dvg2 = (vpDelta - vp) / dv;
+            }
+
+            auto& cell = table.cells[static_cast<size_t>(is * TubeCircuitTables::kNumX + ix)];
+            cell.vp = static_cast<float>(vp);
+            cell.ip = static_cast<float>(res.ip);
+            cell.ig2 = static_cast<float>(res.ig2);
+            cell.dvp_dvg2 = static_cast<float>(dvp_dvg2);
+        }
+    }
+}
+
+void TubeCircuit::buildTables(const CircuitParams& targetParams, TubeCircuitTables& outTables) noexcept
+{
+    if (params != targetParams)
+    {
+        params = targetParams;
+        solveOperatingPoint();
+        updateCachedCoeffs();
+    }
+
+    const auto& spec = TubeDatabase::getSpec(params.tubeType);
+    const double vScale = spec.nominalDriveScaleV;
+
+    if (spec.topology == TubeTopology::DualDiode)
+    {
+        outTables.hasDiodeTable = (params.topologyMode != 2);
+        outTables.hasStageB = false;
+        if (outTables.hasDiodeTable)
+        {
+            const double emission = cached.emission;
+            const double rSeries = cached.rlA;
+            outTables.diodeWarpScale = 2.0 * vScale;
+
+            for (int ix = 0; ix < TubeCircuitTables::kDiodeX; ++ix)
+            {
+                const double vIn = unwarpGridVoltage(ix, TubeCircuitTables::kDiodeX, TubeCircuitTables::kMaxT, outTables.diodeWarpScale);
+                double vNode = vIn;
+                for (int iter = 0; iter < 12; ++iter)
+                {
+                    const double iPos = TubePhysics::evaluateDiodeCurrent(spec.primary, vNode, emission);
+                    const double iNeg = (params.topologyMode == 0)
+                        ? TubePhysics::evaluateDiodeCurrent(spec.secondary, -vNode, emission)
+                        : 0.0;
+                    const double f = (vNode - vIn) / rSeries + (iPos - iNeg);
+
+                    const double iPosP = TubePhysics::evaluateDiodeCurrent(spec.primary, vNode + 1e-4, emission);
+                    const double iNegP = (params.topologyMode == 0)
+                        ? TubePhysics::evaluateDiodeCurrent(spec.secondary, -(vNode + 1e-4), emission)
+                        : 0.0;
+                    const double df = (1.0 / rSeries) + ((iPosP - iNegP) - (iPos - iNeg)) * 10000.0;
+
+                    if (std::abs(f) < 1.0e-7)
+                        break;
+                    vNode -= std::clamp(f / std::max(1e-6, df), -2.5, 2.5);
+                }
+                outTables.diodeNode[static_cast<size_t>(ix)] = static_cast<float>(vNode);
+            }
+        }
+        return;
+    }
+
+    outTables.hasDiodeTable = false;
+    const bool onlySecB = (spec.topology == TubeTopology::DissimilarDualTriode && params.topologyMode == 2);
+    const bool dualCascade = (spec.topology == TubeTopology::DissimilarDualTriode && params.topologyMode == 0);
+
+    populateStageTable(spec, onlySecB, cached.rlA, cached.rkUnbyp, op.ik0, op.vk0, op.vg20,
+                       2.5 * vScale, outTables.stageA);
+
+    outTables.hasStageB = dualCascade;
+    if (dualCascade)
+    {
+        populateStageTable(spec, true, 47000.0, cached.rkUnbyp, op.ik0B, op.vk0B, op.vg20,
+                           10.0, outTables.stageB);
+    }
 }
 
 double TubeCircuit::getScreenBlend() const noexcept
@@ -319,7 +462,7 @@ void TubeCircuit::solveOperatingPoint() noexcept
             resOut = evalStageTube(spec, useSecondary, vpkF, vg2kF, -vkTest, emission);
             vpOut = vp;
             vg2Out = vg2;
-            return vkTest - (resOut.ip + resOut.ig2) * rk; // Monotonically increasing in vkTest
+            return vkTest - (resOut.ip + resOut.ig2) * rk;
         };
 
         double lo = 0.0;
@@ -365,7 +508,6 @@ void TubeCircuit::solveOperatingPoint() noexcept
         double vpP = vpQ, vkP = vkQ;
         double vpM = vpQ, vkM = vkQ;
         TubeCurrentResult rP{}, rM{};
-        // Note: solveSingleStageInstant expects ik0Ref for tx-coupled; here we temporarily match quiescent vpQ
         const double bPlusEff = (spec.isOutputTransformerCoupled && !useSec) ? vpQ : bPlus;
         solveSingleStageInstant(spec, useSec, dv, bPlusEff, vkQ, vg2Q, rl, rkUnbyp, ikQ, vpP, vkP, rP, 12, 1.0e-7);
         solveSingleStageInstant(spec, useSec, -dv, bPlusEff, vkQ, vg2Q, rl, rkUnbyp, ikQ, vpM, vkM, rM, 12, 1.0e-7);
@@ -394,6 +536,241 @@ void TubeCircuit::solveOperatingPoint() noexcept
     }
 }
 
+void TubeCircuit::processBlock(float* samples, size_t numSamples) noexcept
+{
+    if (samples == nullptr || numSamples == 0)
+        return;
+
+    const TubeCircuitTables* tbl = (activeTables != nullptr) ? activeTables : &ownedTables;
+    const auto& spec = TubeDatabase::getSpec(params.tubeType);
+    const double vScale = spec.nominalDriveScaleV;
+    const double bPlus = std::clamp(params.plateVoltage, 20.0, 480.0);
+    const double emission = cached.emission;
+    const double gainNorm = params.autoGain ? (1.0 / (vScale * std::max(0.05, op.smallSignalGain))) : (1.0 / vScale);
+
+    const auto inBp = inTx.prepareBlockParams(params.transformerDrive * 0.45, params.transformerBypass, vScale);
+    const double outTxDrive = spec.isOutputTransformerCoupled
+                                  ? std::max(0.20, params.transformerDrive)
+                                  : params.transformerDrive;
+    const double outScale = vScale * std::max(0.2, op.smallSignalGain);
+    const auto outBp = outTx.prepareBlockParams(outTxDrive, params.transformerBypass, outScale);
+
+    const bool isDiode = (spec.topology == TubeTopology::DualDiode);
+    const bool isCascade = (spec.topology == TubeTopology::DissimilarDualTriode && params.topologyMode == 0);
+    const bool onlySecB = (spec.topology == TubeTopology::DissimilarDualTriode && params.topologyMode == 2);
+
+    const double dcCoeff = dcBlockerCoeff;
+    double dcX1 = dcBlockerX1;
+    double dcY1 = dcBlockerY1;
+
+    double maxDev = 0.0;
+    double maxGridI = 0.0;
+    double maxKneeProx = 0.0;
+    double maxTxSat = 0.0;
+
+    if (isDiode)
+    {
+        const bool isSeriesSag = (params.topologyMode == 2);
+        const double alphaSag = cached.alphaDiodeSag;
+        double sagCap = diodeSagCap;
+
+        for (size_t n = 0; n < numSamples; ++n)
+        {
+            double vIn = static_cast<double>(samples[n]) * vScale;
+            vIn = inTx.processFast(vIn, inBp, maxTxSat);
+
+            double vOut = 0.0;
+            if (isSeriesSag)
+            {
+                const double vDrop = vIn - sagCap;
+                const double iDiode = TubePhysics::evaluateDiodeCurrent(spec.primary, vDrop + 0.65, emission);
+                sagCap += alphaSag * (vIn * 0.35 - sagCap);
+                vOut = vIn - (iDiode - 0.001) * 180.0;
+                const double d = std::abs(vIn - vOut) / std::max(0.2, vScale * 0.45);
+                if (d > maxDev) maxDev = d;
+            }
+            else
+            {
+                vOut = tbl->lookupDiode(vIn);
+                const double d = std::abs(vIn - vOut) / std::max(0.2, vScale * 0.45);
+                if (d > maxDev) maxDev = d;
+            }
+
+            vOut = outTx.processFast(vOut, outBp, maxTxSat);
+
+            const double yDc = vOut - dcX1 + dcCoeff * dcY1;
+            dcX1 = vOut;
+            dcY1 = yDc;
+
+            const double normOut = yDc * gainNorm;
+            samples[n] = std::isfinite(normOut) ? static_cast<float>(std::clamp(normOut, -8.0, 8.0)) : 0.0f;
+        }
+
+        diodeSagCap = sagCap;
+        dcBlockerX1 = dcX1;
+        dcBlockerY1 = dcY1;
+
+        const double sat = std::tanh(maxDev);
+        lastSaturation = std::clamp(std::max(sat, maxTxSat * 0.85), 0.0, 1.0);
+        lastGridCurrent = 0.0;
+        lastBlueGlow = 0.0;
+        return;
+    }
+
+    // Triode / Pentode / Tetrode / Gated-Beam / Dual Cascade
+    const KorenParams& kpA = onlySecB ? spec.secondary : spec.primary;
+    const KorenParams& kpB = spec.secondary;
+
+    const float dtF = static_cast<float>(cached.dt);
+    const float capLeakF = static_cast<float>(cached.capLeak);
+    constexpr float invCinF = 1.0f / 0.22e-6f;
+    const float rkF = static_cast<float>(cached.rk);
+    const float rPsuF = static_cast<float>(cached.rPsu);
+    const float supplySagF = static_cast<float>(params.supplySag);
+    const float vScreenTargetF = static_cast<float>(cached.vScreenTarget);
+    const float rScreenF = static_cast<float>(cached.rScreen);
+    const float bPlusF = static_cast<float>(bPlus);
+    const float vScaleF = static_cast<float>(vScale);
+
+    const float alphaCk8F = static_cast<float>(1.0 - std::pow(1.0 - cached.alphaCk, 8.0));
+    const float alphaPsu8F = static_cast<float>(1.0 - std::pow(1.0 - cached.alphaPsu, 8.0));
+    const float alphaScreen8F = static_cast<float>(1.0 - std::pow(1.0 - cached.alphaScreen, 8.0));
+    const bool hasScreen = (spec.topology != TubeTopology::Triode && spec.topology != TubeTopology::DissimilarDualTriode);
+
+    const float alphaMillerAF = static_cast<float>(cached.alphaMillerA);
+    const float alphaOutAF = static_cast<float>(cached.alphaOutA);
+    const float rStopAF = static_cast<float>(kpA.rStop_Ohm);
+    const float vp0AF = static_cast<float>(op.vp0);
+    const float ik0AF = static_cast<float>(op.ik0);
+    const float vk0AF = static_cast<float>(op.vk0);
+    const float vg20RefF = static_cast<float>(op.vg20);
+    const float avStageAF = static_cast<float>(op.avStageA);
+    const float linearDenomBaseF = 0.025f * bPlusF;
+
+    const float alphaMillerBF = static_cast<float>(cached.alphaMillerB);
+    const float alphaOutBF = static_cast<float>(cached.alphaOutB);
+    const float rStopBF = static_cast<float>(kpB.rStop_Ohm);
+    const float vp0BF = static_cast<float>(op.vp0B);
+    const float ik0BF = static_cast<float>(op.ik0B);
+    const float vk0BF = static_cast<float>(op.vk0B);
+
+    struct FloatStageState
+    {
+        float vGridCap, vCathodeCap, vScreenCap, vPsuCap, vMiller, vOutCap;
+    };
+    FloatStageState stA { static_cast<float>(stateA.vGridCap), static_cast<float>(stateA.vCathodeCap),
+                          static_cast<float>(stateA.vScreenCap), static_cast<float>(stateA.vPsuCap),
+                          static_cast<float>(stateA.vMiller), static_cast<float>(stateA.vOutCap) };
+    FloatStageState stB { static_cast<float>(stateB.vGridCap), static_cast<float>(stateB.vCathodeCap),
+                          static_cast<float>(stateB.vScreenCap), static_cast<float>(stateB.vPsuCap),
+                          static_cast<float>(stateB.vMiller), static_cast<float>(stateB.vOutCap) };
+
+    auto runStage = [&](const KorenParams& kp,
+                        const TubeCircuitTables::StageTable& stbl,
+                        FloatStageState& st,
+                        float vInVolts,
+                        float vp0Ref,
+                        float ik0Ref,
+                        float vk0Ref,
+                        float alphaMiller,
+                        float alphaOut,
+                        float rStop,
+                        bool updateSlowCaps) noexcept -> float
+    {
+        const float vgkEst = (vInVolts - st.vGridCap) - st.vCathodeCap;
+        float iGridEst = 0.0f;
+        if (vgkEst > static_cast<float>(kp.gridOnsetV) - 0.5f)
+        {
+            iGridEst = static_cast<float>(TubePhysics::computeGridCurrent(kp, static_cast<double>(vgkEst), emission));
+            st.vGridCap = std::clamp(st.vGridCap * capLeakF + (iGridEst * invCinF) * dtF, -20.0f, 20.0f);
+        }
+        else
+        {
+            st.vGridCap *= capLeakF;
+        }
+
+        const float vGridRaw = vInVolts - st.vGridCap - iGridEst * rStop;
+        st.vMiller += alphaMiller * (vGridRaw - st.vMiller);
+
+        const float vGridEff = st.vMiller - (st.vCathodeCap - vk0Ref);
+        float vp = 0.0f, ip = 0.0f, ig2 = 0.0f;
+        if (hasScreen)
+            stbl.lookupFloat<true>(vGridEff, st.vPsuCap, st.vScreenCap - vg20RefF, vp, ip, ig2);
+        else
+            stbl.lookupFloat<false>(vGridEff, st.vPsuCap, 0.0f, vp, ip, ig2);
+
+        if (updateSlowCaps)
+        {
+            const float ik = ip + ig2;
+            st.vCathodeCap = std::clamp(st.vCathodeCap + alphaCk8F * (ik * rkF - st.vCathodeCap), 0.0f, bPlusF * 0.5f);
+
+            const float vPsuDroop = bPlusF - std::max(0.0f, ik - ik0Ref) * rPsuF * supplySagF;
+            st.vPsuCap = std::clamp(st.vPsuCap + alphaPsu8F * (vPsuDroop - st.vPsuCap), 15.0f, bPlusF);
+
+            if (hasScreen)
+            {
+                const float vScreenDroop = vScreenTargetF - ig2 * rScreenF;
+                st.vScreenCap = std::clamp(st.vScreenCap + alphaScreen8F * (vScreenDroop - st.vScreenCap), 5.0f, bPlusF);
+            }
+        }
+
+        const float vpAc = vp - vp0Ref;
+        st.vOutCap += alphaOut * (vpAc - st.vOutCap);
+
+        const float linearPred = -avStageAF * vInVolts;
+        const double dev = std::abs(static_cast<double>(st.vOutCap - linearPred))
+                         / std::max(1.0, std::abs(static_cast<double>(linearPred)) + static_cast<double>(linearDenomBaseF));
+        if (dev > maxDev) maxDev = dev;
+        if (static_cast<double>(iGridEst) > maxGridI) maxGridI = static_cast<double>(iGridEst);
+        if (vp < 0.28f * bPlusF)
+        {
+            const double kpProx = static_cast<double>((0.28f * bPlusF - vp) / (0.28f * bPlusF));
+            if (kpProx > maxKneeProx) maxKneeProx = kpProx;
+        }
+
+        return st.vOutCap;
+    };
+
+    for (size_t n = 0; n < numSamples; ++n)
+    {
+        const bool updateSlow = ((n & 7u) == 0u);
+        double vIn = static_cast<double>(samples[n] * vScaleF);
+        vIn = inTx.processFast(vIn, inBp, maxTxSat);
+
+        float vOutF = runStage(kpA, tbl->stageA, stA, static_cast<float>(vIn), vp0AF, ik0AF, vk0AF, alphaMillerAF, alphaOutAF, rStopAF, updateSlow);
+        if (isCascade)
+        {
+            constexpr float interstagePad = 0.16f;
+            vOutF = runStage(kpB, tbl->stageB, stB, vOutF * interstagePad, vp0BF, ik0BF, vk0BF, alphaMillerBF, alphaOutBF, rStopBF, updateSlow);
+        }
+
+        double vOut = outTx.processFast(static_cast<double>(vOutF), outBp, maxTxSat);
+        vOut = -vOut;
+
+        const double yDc = vOut - dcX1 + dcCoeff * dcY1;
+        dcX1 = vOut;
+        dcY1 = yDc;
+
+        samples[n] = static_cast<float>(std::clamp(yDc * gainNorm, -8.0, 8.0));
+    }
+
+    stateA.vGridCap = stA.vGridCap; stateA.vCathodeCap = stA.vCathodeCap; stateA.vScreenCap = stA.vScreenCap;
+    stateA.vPsuCap = stA.vPsuCap;   stateA.vMiller = stA.vMiller;         stateA.vOutCap = stA.vOutCap;
+    stateB.vGridCap = stB.vGridCap; stateB.vCathodeCap = stB.vCathodeCap; stateB.vScreenCap = stB.vScreenCap;
+    stateB.vPsuCap = stB.vPsuCap;   stateB.vMiller = stB.vMiller;         stateB.vOutCap = stB.vOutCap;
+    dcBlockerX1 = dcX1;
+    dcBlockerY1 = dcY1;
+
+    const double stageSat = std::clamp(0.55 * std::tanh(maxDev * 1.8)
+                                       + 0.30 * std::tanh(maxGridI * 4000.0)
+                                       + 0.25 * std::clamp(maxKneeProx, 0.0, 1.0), 0.0, 1.0);
+    lastSaturation = std::clamp(std::max(stageSat, maxTxSat * 0.85), 0.0, 1.0);
+    lastGridCurrent = maxGridI;
+
+    const bool highBPlusPower = (spec.isOutputTransformerCoupled && params.plateVoltage > 240.0);
+    lastBlueGlow = highBPlusPower ? std::clamp((stageSat - 0.15) * 1.15, 0.0, 1.0) : 0.0;
+}
+
 double TubeCircuit::processTriodeOrPentodeStage(const TubeSpec& spec,
                                                 bool useSecondary,
                                                 StageState& st,
@@ -409,18 +786,14 @@ double TubeCircuit::processTriodeOrPentodeStage(const TubeSpec& spec,
     const double rl = useSecondary ? 47000.0 : cached.rlA;
     const double bPlus = std::clamp(params.plateVoltage, 20.0, 480.0);
 
-    // 1. Input coupling capacitor (0.22 uF into 1 MOhm, fc ~ 0.72 Hz -> zero low-cut)
     constexpr double invCin = 1.0 / 0.22e-6;
     const double vGridPrev = vInVolts - st.vGridCap;
     const double iGridEst = TubePhysics::computeGridCurrent(kp, vGridPrev - st.vCathodeCap, cached.emission);
     st.vGridCap = std::clamp(st.vGridCap * cached.capLeak + (iGridEst * invCin) * cached.dt, -20.0, 20.0);
 
     const double vGridRaw = vInVolts - st.vGridCap - iGridEst * kp.rStop_Ohm;
-
-    // 2. Physical Miller Capacitance 1-pole RC filter
     st.vMiller += alphaMiller * (vGridRaw - st.vMiller);
 
-    // 3. Solve implicit tube plate equation (with implicit unbypassed cathode degeneration)
     TubeCurrentResult res{};
     const double vp = solveSingleStageInstant(spec,
                                               useSecondary,
@@ -433,9 +806,10 @@ double TubeCircuit::processTriodeOrPentodeStage(const TubeSpec& spec,
                                               ik0Ref,
                                               st.lastVp,
                                               st.lastVkInst,
-                                              res);
+                                              res,
+                                              10,
+                                              1.0e-6);
 
-    // 4. Update dynamic node capacitors (Rk || Ck, PSU sag, Screen sag)
     const double ik = res.ip + res.ig2;
     st.vCathodeCap = std::clamp(st.vCathodeCap + cached.alphaCk * (ik * cached.rk - st.vCathodeCap), 0.0, bPlus * 0.5);
 
@@ -445,11 +819,9 @@ double TubeCircuit::processTriodeOrPentodeStage(const TubeSpec& spec,
     const double vScreenDroop = cached.vScreenTarget - res.ig2 * cached.rScreen;
     st.vScreenCap = std::clamp(st.vScreenCap + cached.alphaScreen * (vScreenDroop - st.vScreenCap), 5.0, bPlus);
 
-    // 5. Output plate-to-cathode capacitance roll-off (C_pk against rp || RL)
     const double vpAc = vp - vp0Ref;
     st.vOutCap += alphaOut * (vpAc - st.vOutCap);
 
-    // 6. Instantaneous physical saturation metric [0..1]
     const double linearPred = -op.avStageA * vInVolts;
     const double dev = std::abs(st.vOutCap - linearPred) / std::max(1.0, std::abs(linearPred) + 0.025 * bPlus);
     const double gridSat = std::tanh(res.ig1 * 4000.0);
@@ -469,15 +841,14 @@ double TubeCircuit::processDiodeStage(const TubeSpec& spec, double vInVolts, dou
     {
         const double vDrop = vInVolts - diodeSagCap;
         const double iDiode = TubePhysics::evaluateDiodeCurrent(spec.primary, vDrop + 0.65, emission);
-        const double alphaSag = 1.0 - std::exp(-cached.dt / (0.002 + params.supplySag * 0.04));
-        diodeSagCap += alphaSag * (vInVolts * 0.35 - diodeSagCap);
+        diodeSagCap += cached.alphaDiodeSag * (vInVolts * 0.35 - diodeSagCap);
         const double vOut = vInVolts - (iDiode - 0.001) * 180.0;
         outSat = std::clamp(std::tanh(iDiode * 120.0), 0.0, 1.0);
         return vOut;
     }
 
     double vNode = vInVolts;
-    for (int iter = 0; iter < 5; ++iter)
+    for (int iter = 0; iter < 12; ++iter)
     {
         const double iPos = TubePhysics::evaluateDiodeCurrent(spec.primary, vNode, emission);
         const double iNeg = (params.topologyMode == 0)
@@ -485,13 +856,13 @@ double TubeCircuit::processDiodeStage(const TubeSpec& spec, double vInVolts, dou
             : 0.0;
         const double f = (vNode - vInVolts) / rSeries + (iPos - iNeg);
 
-        const double iPosP = TubePhysics::evaluateDiodeCurrent(spec.primary, vNode + 1e-3, emission);
+        const double iPosP = TubePhysics::evaluateDiodeCurrent(spec.primary, vNode + 1e-4, emission);
         const double iNegP = (params.topologyMode == 0)
-            ? TubePhysics::evaluateDiodeCurrent(spec.secondary, -(vNode + 1e-3), emission)
+            ? TubePhysics::evaluateDiodeCurrent(spec.secondary, -(vNode + 1e-4), emission)
             : 0.0;
-        const double df = (1.0 / rSeries) + ((iPosP - iNegP) - (iPos - iNeg)) * 1000.0;
+        const double df = (1.0 / rSeries) + ((iPosP - iNegP) - (iPos - iNeg)) * 10000.0;
 
-        if (std::abs(f) < 1.0e-5)
+        if (std::abs(f) < 1.0e-7)
             break;
         vNode -= std::clamp(f / std::max(1e-6, df), -2.5, 2.5);
     }
@@ -501,7 +872,7 @@ double TubeCircuit::processDiodeStage(const TubeSpec& spec, double vInVolts, dou
     return vNode;
 }
 
-double TubeCircuit::processSample(double inputSample) noexcept
+double TubeCircuit::processSampleDirect(double inputSample) noexcept
 {
     const auto& spec = TubeDatabase::getSpec(params.tubeType);
     const double vScale = spec.nominalDriveScaleV;

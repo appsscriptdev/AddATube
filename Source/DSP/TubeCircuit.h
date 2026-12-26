@@ -4,6 +4,7 @@
 #include "TubePhysics.h"
 #include "TransformerModel.h"
 #include <array>
+#include <cstddef>
 
 namespace addatube
 {
@@ -59,14 +60,142 @@ struct OperatingPoint
     double vk0B = 1.5;
 };
 
+struct TubeCircuitTables
+{
+    static constexpr int kNumX = 256;
+    static constexpr int kNumS = 9;
+    static constexpr int kDiodeX = 512;
+    static constexpr double kMaxT = 0.988;
+    static constexpr double kMinPsuRatio = 0.40;
+    static constexpr double kMaxPsuRatio = 1.00;
+
+    struct alignas(16) Cell
+    {
+        float vp = 0.0f;
+        float ip = 0.0f;
+        float ig2 = 0.0f;
+        float dvp_dvg2 = 0.0f;
+    };
+
+    struct StageTable
+    {
+        std::array<Cell, kNumS * kNumX> cells {};
+        double warpScale = 10.0;
+        double bPlus = 250.0;
+        double invBPlus = 1.0 / 250.0;
+
+        template <bool HasScreen>
+        inline void lookupFloat(float vG, float vPsu, float vScreenDelta,
+                                float& outVp, float& outIp, float& outIg2) const noexcept
+        {
+            const float ws = static_cast<float>(warpScale);
+            const float maxTf = static_cast<float>(kMaxT);
+            const float t = std::clamp(vG / (std::abs(vG) + ws), -maxTf, maxTf);
+            const float fx = ((t + maxTf) * (0.5f / maxTf)) * static_cast<float>(kNumX - 1);
+            const int ix = std::clamp(static_cast<int>(fx), 0, kNumX - 2);
+            const float tx = fx - static_cast<float>(ix);
+
+            const float psuNorm = std::clamp(
+                (vPsu * static_cast<float>(invBPlus) - static_cast<float>(kMinPsuRatio))
+                    * static_cast<float>(1.0 / (kMaxPsuRatio - kMinPsuRatio)),
+                0.0f, 1.0f);
+            const float fs = psuNorm * static_cast<float>(kNumS - 1);
+            const int is = std::clamp(static_cast<int>(fs), 0, kNumS - 2);
+            const float ts = fs - static_cast<float>(is);
+
+            const Cell* row0 = &cells[static_cast<size_t>(is * kNumX)];
+            const Cell* row1 = &cells[static_cast<size_t>((is + 1) * kNumX)];
+
+            const int im1 = std::max(0, ix - 1);
+            const int ip2 = std::min(kNumX - 1, ix + 2);
+            const float tx2 = tx * tx;
+            const float tx3 = tx2 * tx;
+
+            const float p0 = row0[im1].vp + ts * (row1[im1].vp - row0[im1].vp);
+            const float p1 = row0[ix].vp  + ts * (row1[ix].vp  - row0[ix].vp);
+            const float p2 = row0[ix + 1].vp + ts * (row1[ix + 1].vp - row0[ix + 1].vp);
+            const float p3 = row0[ip2].vp + ts * (row1[ip2].vp - row0[ip2].vp);
+
+            const float vpBase = 0.5f * ((2.0f * p1)
+                                         + (-p0 + p2) * tx
+                                         + (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * tx2
+                                         + (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * tx3);
+
+            const Cell& c00 = row0[ix];
+            const Cell& c10 = row0[ix + 1];
+            const Cell& c01 = row1[ix];
+            const Cell& c11 = row1[ix + 1];
+
+            const float ip0 = c00.ip + tx * (c10.ip - c00.ip);
+            const float ip1 = c01.ip + tx * (c11.ip - c01.ip);
+            outIp = ip0 + ts * (ip1 - ip0);
+
+            if constexpr (HasScreen)
+            {
+                const float ig0 = c00.ig2 + tx * (c10.ig2 - c00.ig2);
+                const float ig1 = c01.ig2 + tx * (c11.ig2 - c01.ig2);
+                outIg2 = ig0 + ts * (ig1 - ig0);
+
+                const float dv0 = c00.dvp_dvg2 + tx * (c10.dvp_dvg2 - c00.dvp_dvg2);
+                const float dv1 = c01.dvp_dvg2 + tx * (c11.dvp_dvg2 - c01.dvp_dvg2);
+                const float dvpDvg2 = dv0 + ts * (dv1 - dv0);
+
+                outVp = std::max(0.0f, vpBase + dvpDvg2 * vScreenDelta);
+            }
+            else
+            {
+                outIg2 = 0.0f;
+                outVp = std::max(0.0f, vpBase);
+            }
+        }
+    };
+
+    StageTable stageA;
+    StageTable stageB;
+    std::array<float, kDiodeX> diodeNode {};
+    double diodeWarpScale = 8.0;
+    bool hasStageB = false;
+    bool hasDiodeTable = false;
+
+    inline double lookupDiode(double vIn) const noexcept
+    {
+        const double t = std::clamp(vIn / (std::abs(vIn) + diodeWarpScale), -kMaxT, kMaxT);
+        const double fx = ((t + kMaxT) / (2.0 * kMaxT)) * static_cast<double>(kDiodeX - 1);
+        const int ix = std::clamp(static_cast<int>(fx), 0, kDiodeX - 2);
+        const double tx = fx - static_cast<double>(ix);
+
+        const int im1 = std::max(0, ix - 1);
+        const int ip2 = std::min(kDiodeX - 1, ix + 2);
+        const double p0 = diodeNode[static_cast<size_t>(im1)];
+        const double p1 = diodeNode[static_cast<size_t>(ix)];
+        const double p2 = diodeNode[static_cast<size_t>(ix + 1)];
+        const double p3 = diodeNode[static_cast<size_t>(ip2)];
+        const double tx2 = tx * tx;
+        const double tx3 = tx2 * tx;
+
+        return 0.5 * ((2.0 * p1)
+                      + (-p0 + p2) * tx
+                      + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * tx2
+                      + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * tx3);
+    }
+};
+
 class TubeCircuit
 {
 public:
     void prepare(double sampleRate) noexcept;
     void reset() noexcept;
-    void setParams(const CircuitParams& newParams) noexcept;
+    void setParams(const CircuitParams& newParams, const TubeCircuitTables* externalTables = nullptr) noexcept;
 
-    double processSample(double inputSample) noexcept;
+    // Builds operating point & precomputed L1 tables for a given parameter set
+    void buildTables(const CircuitParams& targetParams, TubeCircuitTables& outTables) noexcept;
+
+    // Fast block-level LUT processor (used in audio thread)
+    void processBlock(float* samples, size_t numSamples) noexcept;
+
+    // Exact direct Newton-Raphson solver (used for single-sample fallback & AddATubeAnalyzer residual verification)
+    double processSampleDirect(double inputSample) noexcept;
+    double processSample(double inputSample) noexcept { return processSampleDirect(inputSample); }
 
     const OperatingPoint& getOperatingPoint() const noexcept { return op; }
     double getLastSaturation() const noexcept { return lastSaturation; }
@@ -100,6 +229,7 @@ private:
         double alphaScreen = 0.0001;
         double alphaOutA = 1.0;
         double alphaOutB = 1.0;
+        double alphaDiodeSag = 0.001;
         double rk = 1800.0;
         double rlA = 100000.0;
         double rkUnbyp = 540.0;
@@ -112,6 +242,16 @@ private:
 
     void solveOperatingPoint() noexcept;
     void updateCachedCoeffs() noexcept;
+    void populateStageTable(const TubeSpec& spec,
+                            bool useSecondary,
+                            double rl,
+                            double rkUnbyp,
+                            double ik0Ref,
+                            double vk0Ref,
+                            double vg20Ref,
+                            double warpScale,
+                            TubeCircuitTables::StageTable& table) const noexcept;
+
     double getScreenBlend() const noexcept;
     double getEffectiveEmission() const noexcept;
     double getEffectiveRk(const TubeSpec& spec) const noexcept;
@@ -156,6 +296,9 @@ private:
     CircuitParams params;
     OperatingPoint op;
     CachedCoeffs cached;
+
+    TubeCircuitTables ownedTables;
+    const TubeCircuitTables* activeTables = nullptr;
 
     StageState stateA;
     StageState stateB;

@@ -7,7 +7,7 @@
 [![C++20 / JUCE](https://img.shields.io/badge/C%2B%2B20-JUCE%208-22252c?style=flat-square)](https://github.com/juce-framework/JUCE)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34c759?style=flat-square)](LICENSE)
 
-**[Download AddATube v1.0.0 Installer (.dmg)](https://github.com/appsscriptdev/AddATube/releases/download/v1.0.0/AddATube-Installer.dmg)** · **[Website & Interactive Demo](https://appsscriptdev.github.io/addatube/)**
+**[Download AddATube v1.1.0 Installer (.dmg)](https://github.com/appsscriptdev/AddATube/releases/download/v1.1.0/AddATube-Installer.dmg)** · **[Website & Interactive Demo](https://appsscriptdev.github.io/addatube/)**
 
 ---
 
@@ -71,16 +71,22 @@ On the surface: a tube selector, **Input Gain**, **Output Gain**, and a photorea
 
 ---
 
-## Verified DSP & Validation
+## Verified DSP, Efficiency & Validation (`v1.1.0`)
 
-- **`AddATubeAnalyzer` (24-Tube Sweep)**: `0` failures across all 24 tubes (`±0.28 dB` max EQ deviation 20 Hz–10 kHz, `±0.27 dB` unity-gain calibration, zero `NaN`/`Inf` from `44.1 kHz` to `192 kHz`, `19.23%` single-core CPU at `48 kHz` / `4x` oversampling).
+- **8.2x CPU Speedup (`48 kHz / 4x OS`)**:
+  - Single stereo `EF86` instance: **`2.34%` of 1 core** (down from `19.23%` in `v1.0.0`).
+  - 20 mixed stereo instances (single-threaded): **`61.93%` of 1 core** (spread across M4's Performance cores at ~15% total).
+- **Direct Newton-Raphson vs. L1-Resident LUT Residual (`@ 0 dBFS, 192 kHz`)**:
+  - `EF86`: `-74.12 dB` · `12AX7`: `-76.53 dB` · `5881`: `-67.83 dB` · `6BA6`: `-66.34 dB`
+  - `6AL5`: `-100.24 dB` · `6BN6`: `-85.62 dB` · `12DW7`: `-61.02 dB` · `EL34`: `-70.72 dB`
+- **`AddATubeAnalyzer` (24-Tube Sweep)**: `0` failures across all 24 tubes (`0.21–0.27 dB` max EQ deviation 20 Hz–10 kHz, `±0.17 dB` unity-gain calibration, zero `NaN`/`Inf` from `44.1 kHz` to `192 kHz`).
 - **`auval -v aufx AdTu AdTb`**: `AU VALIDATION SUCCEEDED`.
 
 ---
 
 ## Installation (macOS)
 
-1. Download **[AddATube-Installer.dmg](https://github.com/appsscriptdev/AddATube/releases/download/v1.0.0/AddATube-Installer.dmg)**.
+1. Download **[AddATube-Installer.dmg](https://github.com/appsscriptdev/AddATube/releases/download/v1.1.0/AddATube-Installer.dmg)**.
 2. Open the `.dmg` and double-click **`Install AddATube.pkg`** to install:
    - Audio Unit: `/Library/Audio/Plug-Ins/Components/AddATube.component`
    - VST3: `/Library/Audio/Plug-Ins/VST3/AddATube.vst3`

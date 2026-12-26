@@ -211,7 +211,7 @@ double TubePhysics::evaluateDiodeCurrent(const KorenParams& p, double vAk, doubl
     // Child-Langmuir 3/2 power law with soft thermal emission saturation
     const double iRaw = (2.2e-3 * emissionScale) * vp * std::sqrt(vp + 1.0e-9) * (420.0 / std::max(100.0, p.kg1));
     const double iSat = 0.018 * emissionScale; // ~18 mA thermionic saturation ceiling
-    return iSat * std::tanh(iRaw / iSat);
+    return iSat * fastTanh(iRaw / iSat);
 }
 
 } // namespace addatube

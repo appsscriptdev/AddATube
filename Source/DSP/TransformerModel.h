@@ -9,6 +9,18 @@ namespace addatube
 class TransformerModel
 {
 public:
+    struct BlockParams
+    {
+        bool active = false;
+        double drive = 0.0;
+        double invNominalScale = 1.0;
+        double fluxScale = 0.0;
+        double asymOffset = 0.0;
+        double satWeight = 0.0;
+        double kneeCoeff = 0.0;
+        double nominalScale = 1.0;
+    };
+
     void prepare(double sampleRate) noexcept
     {
         fs = std::max(8000.0, sampleRate);
@@ -24,41 +36,63 @@ public:
         lastFluxSat = 0.0;
     }
 
-    // Processes one voltage sample normalized around nominal operating scale.
-    // Returns saturated voltage; bypasses cleanly when bypassed == true.
-    inline double process(double vIn, double drive01, bool bypassed, double nominalScale = 1.0) noexcept
+    inline BlockParams prepareBlockParams(double drive01, bool bypassed, double nominalScale) const noexcept
     {
+        BlockParams bp;
         if (bypassed || drive01 <= 1.0e-5)
+            return bp;
+
+        bp.active = true;
+        bp.drive = std::clamp(drive01, 0.0, 1.0);
+        bp.nominalScale = std::max(0.1, nominalScale);
+        bp.invNominalScale = 1.0 / bp.nominalScale;
+        const double fluxGain = 0.15 + 1.85 * bp.drive * bp.drive;
+        bp.fluxScale = (1.0 - fluxLeak) * (fluxGain * 14.0);
+        bp.asymOffset = 0.09 * bp.drive;
+        bp.satWeight = bp.drive * 0.75;
+        bp.kneeCoeff = 0.12 * bp.drive;
+        return bp;
+    }
+
+    static inline double fastTanh(double x) noexcept
+    {
+        if (x >= 3.0) return 1.0;
+        if (x <= -3.0) return -1.0;
+        const double x2 = x * x;
+        return x * (27.0 + x2) / (27.0 + 9.0 * x2);
+    }
+
+    inline double processFast(double vIn, const BlockParams& bp, double& maxFluxSat) noexcept
+    {
+        if (!bp.active)
         {
             flux *= fluxLeak;
-            lastFluxSat = 0.0;
             return vIn;
         }
 
-        const double drive = std::clamp(drive01, 0.0, 1.0);
-        const double normIn = vIn / std::max(0.1, nominalScale);
+        const double normIn = vIn * bp.invNominalScale;
+        flux = std::clamp(fluxLeak * flux + bp.fluxScale * normIn, -6.0, 6.0);
 
-        // Integrate magnetic flux (low frequencies build more flux, just like real iron)
-        // Scale factor tuned so drive=1.0 hits ~30% flux saturation on 0 dBFS 60Hz sine
-        const double fluxGain = (0.15 + 1.85 * drive * drive);
-        flux = fluxLeak * flux + (1.0 - fluxLeak) * (normIn * fluxGain * 14.0);
-        flux = std::clamp(flux, -6.0, 6.0);
+        const double t = fastTanh(flux + bp.asymOffset);
+        const double muInc = 1.0 - t * t;
+        const double satGain = (1.0 - bp.satWeight) + bp.satWeight * muInc;
 
-        // Asymmetric core bias (subtle even-order iron hysteresis)
-        const double asymFlux = flux + 0.09 * drive;
-        const double t = std::tanh(asymFlux);
-        const double muInc = 1.0 - t * t; // sech^2(flux) = incremental permeability
+        const double peakKnee = normIn / (1.0 + bp.kneeCoeff * normIn * normIn);
+        const double absT = std::abs(t);
+        if (absT > maxFluxSat)
+            maxFluxSat = absT;
+        lastFluxSat = absT;
+        return (peakKnee * bp.nominalScale) * satGain;
+    }
 
-        // Blend linear permeability (1.0) with core-saturated permeability
-        // Note: at small signal (flux ~ 0), muInc == 1.0, so gain == 1.0 (zero EQ!)
-        const double satGain = (1.0 - drive * 0.75) + (drive * 0.75) * muInc;
-
-        // Subtle odd-order winding/eddy soft knee on instantaneous peaks
-        const double peakKnee = normIn / (1.0 + 0.12 * drive * normIn * normIn);
-        const double vOut = (peakKnee * nominalScale) * satGain;
-
-        lastFluxSat = std::clamp(std::abs(t), 0.0, 1.0);
-        return vOut;
+    // Legacy single-sample path kept for direct solver verification
+    inline double process(double vIn, double drive01, bool bypassed, double nominalScale = 1.0) noexcept
+    {
+        const auto bp = prepareBlockParams(drive01, bypassed, nominalScale);
+        double tmpMax = 0.0;
+        if (!bp.active)
+            lastFluxSat = 0.0;
+        return processFast(vIn, bp, tmpMax);
     }
 
     double getLastSaturation() const noexcept { return lastFluxSat; }

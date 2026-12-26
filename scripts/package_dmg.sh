@@ -61,7 +61,7 @@ chmod +x "${SCRIPTS_DIR}/postinstall"
 pkgbuild \
     --root "${AU_ROOT}" \
     --identifier "com.addatube.pkg.au" \
-    --version "1.0.0" \
+    --version "1.1.0" \
     --install-location "/Library/Audio/Plug-Ins/Components" \
     --scripts "${SCRIPTS_DIR}" \
     "${PKG_DIR}/AddATube-AU.pkg" >/dev/null
@@ -69,21 +69,21 @@ pkgbuild \
 pkgbuild \
     --root "${VST3_ROOT}" \
     --identifier "com.addatube.pkg.vst3" \
-    --version "1.0.0" \
+    --version "1.1.0" \
     --install-location "/Library/Audio/Plug-Ins/VST3" \
     "${PKG_DIR}/AddATube-VST3.pkg" >/dev/null
 
 pkgbuild \
     --root "${APP_ROOT}" \
     --identifier "com.addatube.pkg.app" \
-    --version "1.0.0" \
+    --version "1.1.0" \
     --install-location "/Applications" \
     "${PKG_DIR}/AddATube-Standalone.pkg" >/dev/null
 
 cat > "${STAGE_DIR}/distribution.xml" <<'EOF'
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
-    <title>AddATube 1.0.0</title>
+    <title>AddATube 1.1.0</title>
     <options customize="allow" require-scripts="false" hostArchitectures="arm64"/>
     <domains enable_localSystem="true" enable_currentUserHome="true"/>
     <choices-outline>
@@ -100,9 +100,9 @@ cat > "${STAGE_DIR}/distribution.xml" <<'EOF'
     <choice id="app" title="AddATube Standalone App" description="Installs AddATube.app to Applications.">
         <pkg-ref id="com.addatube.pkg.app"/>
     </choice>
-    <pkg-ref id="com.addatube.pkg.au" version="1.0.0" onConclusion="none">AddATube-AU.pkg</pkg-ref>
-    <pkg-ref id="com.addatube.pkg.vst3" version="1.0.0" onConclusion="none">AddATube-VST3.pkg</pkg-ref>
-    <pkg-ref id="com.addatube.pkg.app" version="1.0.0" onConclusion="none">AddATube-Standalone.pkg</pkg-ref>
+    <pkg-ref id="com.addatube.pkg.au" version="1.1.0" onConclusion="none">AddATube-AU.pkg</pkg-ref>
+    <pkg-ref id="com.addatube.pkg.vst3" version="1.1.0" onConclusion="none">AddATube-VST3.pkg</pkg-ref>
+    <pkg-ref id="com.addatube.pkg.app" version="1.1.0" onConclusion="none">AddATube-Standalone.pkg</pkg-ref>
 </installer-gui-script>
 EOF
 
@@ -115,7 +115,7 @@ productbuild \
 cp -R "${APP_SRC}" "${DMG_STAGE}/AddATube.app"
 
 cat > "${DMG_STAGE}/README.txt" <<'EOF'
-AddATube 1.0.0 — Virtual Vacuum Tube Circuit Plugin (AU / VST3 / Standalone)
+AddATube 1.1.0 — Virtual Vacuum Tube Circuit Plugin (AU / VST3 / Standalone)
 
 To install:
   Double-click "Install AddATube.pkg" to install the Audio Unit (.component),

@@ -44,6 +44,9 @@ public:
 private:
     static constexpr int kMaxChannels = 2;
     std::array<TubeCircuit, kMaxChannels> circuits;
+    TubeCircuitTables sharedTables;
+    CircuitParams lastTableParams;
+    bool hasBuiltTables = false;
 
     // 0 = 2x (order 1), 1 = 4x (order 2), 2 = 8x (order 3)
     std::array<std::unique_ptr<juce::dsp::Oversampling<float>>, 3> oversamplers;

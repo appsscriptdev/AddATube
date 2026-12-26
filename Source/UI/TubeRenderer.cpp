@@ -25,6 +25,10 @@ void TubeRenderer::updateTelemetry(float saturation01, float heaterLevel, float 
     const float dt = std::clamp(dtSeconds, 0.001f, 0.1f);
     const float targetSat = std::clamp(saturation01, 0.0f, 1.0f);
 
+    const float prevSat = smoothedSat;
+    const float prevHeater = smoothedHeater;
+    const float prevBlue = smoothedBlue;
+
     // Asymmetric thermal inertia: ~25 ms rise, ~180 ms decay
     const float tau = (targetSat > smoothedSat) ? 0.025f : 0.180f;
     const float alpha = 1.0f - std::exp(-dt / tau);
@@ -34,7 +38,12 @@ void TubeRenderer::updateTelemetry(float saturation01, float heaterLevel, float 
     smoothedHeater += alphaH * (std::clamp(heaterLevel, 0.3f, 1.2f) - smoothedHeater);
     smoothedBlue += alpha * (std::clamp(blueGlow01, 0.0f, 1.0f) - smoothedBlue);
 
-    repaint();
+    if (std::abs(smoothedSat - prevSat) > 0.0005f
+        || std::abs(smoothedHeater - prevHeater) > 0.0005f
+        || std::abs(smoothedBlue - prevBlue) > 0.0005f)
+    {
+        repaint();
+    }
 }
 
 void TubeRenderer::setInstantGlowForSnapshot(float sat01, float heater01, float blue01)

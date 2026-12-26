@@ -88,7 +88,7 @@ HarmonicStats measureHarmonics(AddATubeEngine& engine, const CircuitParams& cp, 
 {
     engine.prepare(fs, 512, 2);
     const double freqHz = 1000.0;
-    const int settleSamples = static_cast<int>(fs * 0.35);
+    const int settleSamples = static_cast<int>(fs * 0.85);
     const int N = 4800; // Exact 100 cycles of 1 kHz at 48 kHz (zero fractional-cycle DC leakage)
 
     juce::AudioBuffer<float> buf(2, 512);
@@ -359,7 +359,11 @@ int main(int argc, char* argv[])
         const auto hHigh = measureHarmonics(engine, cp, fs, 18.0f);
 
         if (std::abs(g1k) > 0.6 || maxEqDev > 0.6 || hHigh.hasNan || hHigh.dcOffset > 0.002)
+        {
+            std::printf("  [FAIL %s: g1k=%.2f eq=%.2f nan=%d dc=%.5f]\n",
+                        spec.name, g1k, maxEqDev, hHigh.hasNan ? 1 : 0, hHigh.dcOffset);
             ++failures;
+        }
 
         const auto& op = [&]() {
             TubeCircuit tc;
@@ -436,9 +440,72 @@ int main(int argc, char* argv[])
     const double elapsedSec = std::chrono::duration<double>(t1 - t0).count();
     const double audioSec = static_cast<double>(blocks * 512) / 48000.0;
     const double cpuPct = 100.0 * (elapsedSec / audioSec);
-    std::printf("CPU Load (stereo EF86 @ 48kHz, 4x OS): %.2f%% of 1 core\n", cpuPct);
-    if (cpuPct > 25.0)
+    std::printf("CPU Load (1 stereo EF86 @ 48kHz, 4x OS): %.2f%% of 1 core\n", cpuPct);
+    if (cpuPct > 3.5)
         ++failures;
+
+    // 20-instance stereo CPU benchmark (mixed topologies)
+    std::array<AddATubeEngine, 20> rack;
+    std::array<CircuitParams, 20> rackParams;
+    const TubeType rackTubes[] = {
+        TubeType::EF86, TubeType::T12AX7, TubeType::T5881, TubeType::T6BA6,
+        TubeType::T6AL5, TubeType::T6BN6, TubeType::T12DW7, TubeType::EL34
+    };
+    for (size_t i = 0; i < 20; ++i)
+    {
+        rack[i].prepare(48000.0, 512, 2);
+        rackParams[i] = makeDefaultParams(rackTubes[i % 8]);
+    }
+    const int rackBlocks = 250; // ~2.67s of 20-instance stereo audio
+    const auto rt0 = std::chrono::high_resolution_clock::now();
+    for (int b = 0; b < rackBlocks; ++b)
+    {
+        for (size_t i = 0; i < 20; ++i)
+            rack[i].process(benchBuf, rackParams[i], 6.0f, 0.0f, 1);
+    }
+    const auto rt1 = std::chrono::high_resolution_clock::now();
+    const double rackElapsed = std::chrono::duration<double>(rt1 - rt0).count();
+    const double rackAudioSec = static_cast<double>(rackBlocks * 512) / 48000.0;
+    const double rackCpuPct = 100.0 * (rackElapsed / rackAudioSec);
+    std::printf("CPU Load (20 stereo instances mixed @ 48kHz, 4x OS, single thread): %.2f%% of 1 core\n", rackCpuPct);
+    if (rackCpuPct > 65.0)
+        ++failures;
+
+    // Direct Newton-Raphson vs. Optimized LUT Residual Verification
+    std::printf("\n=== Direct Newton-Raphson vs. LUT Residual (@ 0 dBFS, 192 kHz) ===\n");
+    for (TubeType t : rackTubes)
+    {
+        const auto& spec = TubeDatabase::getSpec(t);
+        const auto cp = makeDefaultParams(t);
+        TubeCircuit directC, lutC;
+        directC.prepare(192000.0);
+        lutC.prepare(192000.0);
+        directC.setParams(cp);
+        lutC.setParams(cp);
+
+        constexpr int N = 4096;
+        std::vector<float> lutBuf(N, 0.0f);
+        double errSq = 0.0, sigSq = 0.0;
+        for (int i = 0; i < N; ++i)
+        {
+            const float x = 0.8f * static_cast<float>(std::sin(kTwoPi * 1000.0 * i / 192000.0));
+            lutBuf[static_cast<size_t>(i)] = x;
+        }
+        lutC.processBlock(lutBuf.data(), N);
+        for (int i = 0; i < N; ++i)
+        {
+            const float x = 0.8f * static_cast<float>(std::sin(kTwoPi * 1000.0 * i / 192000.0));
+            const double dOut = directC.processSampleDirect(static_cast<double>(x));
+            const double lOut = static_cast<double>(lutBuf[static_cast<size_t>(i)]);
+            const double diff = dOut - lOut;
+            errSq += diff * diff;
+            sigSq += dOut * dOut;
+        }
+        const double rmsDb = 10.0 * std::log10(std::max(1.0e-12, errSq / std::max(1.0e-12, sigSq)));
+        std::printf("%-8s: Direct-vs-LUT RMS Residual = %6.2f dB\n", spec.name, rmsDb);
+        if (rmsDb > -50.0)
+            ++failures;
+    }
 
     std::printf("\nSummary: %d failures\n", failures);
     return failures == 0 ? 0 : 1;
